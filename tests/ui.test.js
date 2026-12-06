@@ -414,6 +414,12 @@ test('U9 进入次日成功：真实打烊后点 nextDayButton 进入第 2 天�
   assert.equal(state.closed, true);
   assert.equal(elements.get('overlay').hidden, false);
 
+  const reportNode = elements.get('report');
+  assert.equal(reportNode.children.includes(ui.interactive.nextDayButton), true);
+  assert.equal(ui.interactive.nextDayButton.parentNode === reportNode, true);
+  assert.equal(reportNode.children.includes(ui.interactive.restartButtons[1]), true);
+  assert.equal(ui.interactive.restartButtons[1].parentNode === reportNode, true);
+
   withIntervalSpy((calls) => {
     click(ui.interactive.nextDayButton);
 
