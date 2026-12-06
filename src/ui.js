@@ -27,7 +27,7 @@ import {
 import { createInitialState, getHeart } from './state.js';
 import { tick } from './clock.js';
 import { getTempZone, tempBandSegments } from './bath.js';
-import { buy, changeWater, closeDay, dropMaterial, dropSnack } from './actions.js';
+import { buy, changeWater, closeDay, dropMaterial, dropSnack, nextDay } from './actions.js';
 import { isTeachingDay, needExp } from './player.js';
 import { REASON_TEXT } from './messages.js';
 
@@ -46,6 +46,8 @@ const ZONE_LABEL = {
   EXTREME: '极限区',
 };
 
+const VISITOR_BADGE = '（到访）';
+
 const SHOP_IDS = [...Object.keys(MATERIALS), ...Object.keys(SNACKS)];
 const INVENTORY_IDS = [...Object.keys(MATERIALS), ...Object.keys(SNACKS)];
 
@@ -58,6 +60,7 @@ export const interactive = {
   bubbles: [],         // [{ index, node }]
   waterButton: null,
   closeButton: null,
+  nextDayButton: null,
   restartButtons: [],
 };
 
@@ -267,11 +270,15 @@ function buildReport() {
 
   refs.report.summary = make('p', 'net');
   refs.report.hint = make('p', 'hint');
+  const nextDayButton = make('button', '', '进入次日');
+  nextDayButton.dataset.action = 'next-day';
+  interactive.nextDayButton = nextDayButton;
+
   const restart = make('button', '', '重开一天');
   restart.dataset.action = 'restart';
   interactive.restartButtons.push(restart);
 
-  report.append(refs.report.title, refs.report.table, refs.report.summary, refs.report.hint, restart);
+  report.append(refs.report.title, refs.report.table, refs.report.summary, refs.report.hint, nextDayButton, restart);
 }
 
 // ============================================================
@@ -330,6 +337,11 @@ export function bandSegmentsFor(guest) {
 /** 候位显示名：熟客 → 遭遇 NPC → 原始 id（纯函数，供测试直接断言） */
 export function queueGuestName(guestId) {
   return GUESTS[guestId]?.name ?? ENCOUNTERS[guestId]?.name ?? guestId;
+}
+
+/** 判定是否为到访者（ENCOUNTERS 成员，纯函数，供测试直接断言） */
+export function isVisitorGuest(guestId) {
+  return Boolean(ENCOUNTERS[guestId]);
 }
 
 function tempBandHtml(guest, temp) {
@@ -410,7 +422,10 @@ function renderSeats() {
 }
 
 function renderSide() {
-  const queueNames = state.queue.map((entry) => queueGuestName(entry.guestId));
+  const queueNames = state.queue.map((entry) => {
+    const name = queueGuestName(entry.guestId);
+    return isVisitorGuest(entry.guestId) ? `${name}${VISITOR_BADGE}` : name;
+  });
   byId('queue').textContent =
     `候位 ${state.queue.length} / ${POOL.QUEUE_LIMIT} 人${queueNames.length ? `（${queueNames.join('、')}）` : ''}`;
 
@@ -505,6 +520,16 @@ export function handleClick(event) {
   }
   if (action === 'restart') {
     newRun();
+    return;
+  }
+  if (action === 'next-day') {
+    const result = nextDay(state);
+    if (!result.ok) {
+      toast(REASON_TEXT[result.reason] ?? result.reason);
+      return;
+    }
+    restartTimer();
+    render();
     return;
   }
   if (state.closed) {

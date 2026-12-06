@@ -384,3 +384,114 @@ test('U5 渲染只读且不抽随机数：种子不变、抛错桩不触发、st
 
   resetUi();
 });
+
+// ============================================================
+// 批 C1a（U9~U12）：进入次日、连点保护与候位到访徽标
+// ============================================================
+function withIntervalSpy(fn) {
+  const origSetInterval = globalThis.setInterval;
+  const origClearInterval = globalThis.clearInterval;
+  const calls = [];
+  globalThis.setInterval = (_cb, ms) => {
+    calls.push(ms);
+    return calls.length;
+  };
+  globalThis.clearInterval = () => {};
+  try {
+    return fn(calls);
+  } finally {
+    globalThis.setInterval = origSetInterval;
+    globalThis.clearInterval = origClearInterval;
+  }
+}
+
+// ============================================================
+// U9 进入次日成功（真实流程）
+// ============================================================
+test('U9 进入次日成功：真实打烊后点 nextDayButton 进入第 2 天并重启计时', () => {
+  const state = resetUi();
+  click(ui.interactive.closeButton);
+  assert.equal(state.closed, true);
+  assert.equal(elements.get('overlay').hidden, false);
+
+  withIntervalSpy((calls) => {
+    click(ui.interactive.nextDayButton);
+
+    assert.equal(state.day, 2);
+    assert.equal(state.closed, false);
+    assert.equal(state.time, 0);
+    assert.equal(elements.get('overlay').hidden, true);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0], 1000);
+  });
+});
+
+// ============================================================
+// U10 未打烊点「进入次日」
+// ============================================================
+test('U10 未打烊点「进入次日」：提示 NOT_CLOSED、不重启计时、状态不变', () => {
+  const state = resetUi();
+  const beforeJson = JSON.stringify(state);
+
+  withIntervalSpy((calls) => {
+    click(ui.interactive.nextDayButton);
+
+    assert.equal(elements.get('toast').textContent, '还没打烊，不能进入次日');
+    assert.equal(elements.get('toast').hidden, false);
+    assert.equal(state.day, 1);
+    assert.equal(calls.length, 0);
+    assert.equal(JSON.stringify(state), beforeJson);
+  });
+});
+
+// ============================================================
+// U11 连点保护
+// ============================================================
+test('U11 连点保护：打烊后连点两次「进入次日」只生效一次，第二次不抽随机数', () => {
+  const state = resetUi();
+  click(ui.interactive.closeButton);
+
+  withIntervalSpy((calls) => {
+    click(ui.interactive.nextDayButton);
+    const beforeSecondJson = JSON.stringify(state);
+
+    const origRng = state.rng;
+    const origVisitRng = state.visitRng;
+    state.rng = throwingRng('state.rng');
+    state.visitRng = throwingRng('state.visitRng');
+    try {
+      click(ui.interactive.nextDayButton);
+    } finally {
+      state.rng = origRng;
+      state.visitRng = origVisitRng;
+    }
+
+    assert.equal(state.day, 2);
+    assert.equal(JSON.stringify(state), beforeSecondJson);
+    assert.equal(elements.get('toast').textContent, '还没打烊，不能进入次日');
+    assert.equal(calls.length, 1);
+  });
+});
+
+// ============================================================
+// U12 候位徽标与 isVisitorGuest
+// ============================================================
+test('U12 候位徽标：到访者带「（到访）」后缀、空队列无括号、isVisitorGuest 三态', () => {
+  const state = resetUi();
+  state.queue = [
+    { guestId: 'GUEST_BONE_KING_GUARD', enqueuedAt: 0 },
+    { guestId: 'ANT_FOREMAN', enqueuedAt: 0 },
+  ];
+  ui.render();
+  assert.equal(elements.get('queue').textContent, '候位 2 / 3 人（骨王近卫、红魔蚁工头（到访））');
+
+  state.queue = [];
+  ui.render();
+  assert.equal(elements.get('queue').textContent, '候位 0 / 3 人');
+
+  assert.equal(ui.isVisitorGuest('ANT_FOREMAN'), true);
+  assert.equal(ui.isVisitorGuest('GUEST_BONE_KING_GUARD'), false);
+  assert.equal(ui.isVisitorGuest('NO_SUCH_ID'), false);
+
+  resetUi();
+});
