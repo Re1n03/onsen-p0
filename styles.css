@@ -174,3 +174,6 @@ button.active { color: #1f2933; }
 .report td { padding: 4px 6px; border-bottom: 1px solid var(--line); }
 .report td:last-child { text-align: right; }
 .report .net { font-size: 18px; font-weight: bold; }
+
+/* 前台动态行样式 */
+.feed-row { color: var(--muted); font-size: 12px; margin-top: 2px; }

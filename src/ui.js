@@ -48,6 +48,17 @@ const ZONE_LABEL = {
 
 const VISITOR_BADGE = '（到访）';
 
+// 前台动态上限与事件文案（不写入 src/messages.js）
+const FEED_MAX = 5;
+const FEED_TEXT = {
+  ARRIVES: (name) => `今日预告：${name}将来访`,
+  SEATED: (name) => `${name}到店入座`,
+  QUEUED: (name) => `${name}到店，进入候位`,
+  DEFERRED: (name) => `${name}到店，候位已满，暂在门口等候`,
+  LOST: (name) => `${name}等得太久，离开了`,
+  FROM_QUEUE: (name) => `${name}从候位入座`,
+};
+
 const SHOP_IDS = [...Object.keys(MATERIALS), ...Object.keys(SNACKS)];
 const INVENTORY_IDS = [...Object.keys(MATERIALS), ...Object.keys(SNACKS)];
 
@@ -68,6 +79,8 @@ const refs = {
   hud: {},
   pool: {},
   seats: [],
+  trayText: null,
+  feedRows: [],
   report: {},
 };
 
@@ -77,6 +90,8 @@ let speed = UI.SPEEDS[0];
 let selectedMaterial = null;
 let timer = null;
 let toastTimer = null;
+let feedLines = []; // 前台动态列表，最新在前，最多保留 FEED_MAX 条
+const deferredNpcIds = new Set(); // 已提示过候位已满的到访者 id，避免连续推迟刷屏
 
 // ============================================================
 // 一、启动时创建 DOM（之后不再重建）
@@ -243,6 +258,25 @@ function buildShop() {
     box.appendChild(button);
     interactive.shopButtons.push(button);
   }
+}
+
+/** 挂载前台托盘文字与 5 个预建动态行（之后不再改写 tray.innerHTML / textContent） */
+function buildSide() {
+  const tray = byId('tray');
+  tray.innerHTML = '';
+  const trayText = make('div');
+  refs.trayText = trayText;
+  refs.feedRows = [];
+
+  const rows = [];
+  for (let i = 0; i < FEED_MAX; i += 1) {
+    const row = make('div', 'feed-row');
+    row.dataset.feed = String(i);
+    row.hidden = true;
+    refs.feedRows.push(row);
+    rows.push(row);
+  }
+  tray.append(trayText, ...rows);
 }
 
 function buildReport() {
@@ -430,14 +464,21 @@ function renderSide() {
     `候位 ${state.queue.length} / ${POOL.QUEUE_LIMIT} 人${queueNames.length ? `（${queueNames.join('、')}）` : ''}`;
 
   if (state.tray.length === 0) {
-    byId('tray').textContent = '托盘：空';
+    refs.trayText.textContent = '托盘：空';
   } else {
-    byId('tray').textContent = state.tray.map((item) => {
+    refs.trayText.textContent = state.tray.map((item) => {
       if (!item.guestId) {
         return `托盘：${SNACKS.SNK_001.name} 未认领 · ${Math.max(0, item.recycleAt - state.time)} 秒后回收`;
       }
       return `托盘：${SNACKS.SNK_001.name} 已认领 · ${Math.max(0, item.eatAt - state.time)} 秒后食用`;
     }).join(' ');
+  }
+
+  for (let i = 0; i < FEED_MAX; i += 1) {
+    const row = refs.feedRows[i];
+    const line = feedLines[i];
+    row.textContent = line ?? '';
+    row.hidden = line === undefined;
   }
 
   for (const entry of interactive.inventoryButtons) {
@@ -481,18 +522,66 @@ export function render() {
 }
 
 // ============================================================
-// 三、计时与提示
+// 三、计时、前台动态与提示
 // ============================================================
+function pushFeed(line) {
+  feedLines.unshift(line);
+  if (feedLines.length > FEED_MAX) feedLines.length = FEED_MAX;
+}
+
+function clearFeed() {
+  feedLines = [];
+  deferredNpcIds.clear();
+}
+
+/** 消费引擎事件并生成前台动态提示（按事件顺序推入最新） */
+function consumeEvents(events) {
+  // 先扫描本批 visitorSeated，避免同批伴随的 guestSeated 重复提示
+  const seatedVisitors = new Set();
+  for (const event of events) {
+    if (event.type === 'visitorSeated') seatedVisitors.add(event.npcId);
+  }
+
+  for (const event of events) {
+    if (event.type === 'visitorArrives') {
+      pushFeed(FEED_TEXT.ARRIVES(queueGuestName(event.npcId)));
+    } else if (event.type === 'visitorSeated') {
+      deferredNpcIds.delete(event.npcId);
+      pushFeed(FEED_TEXT.SEATED(queueGuestName(event.npcId)));
+    } else if (event.type === 'visitorQueued') {
+      deferredNpcIds.delete(event.npcId);
+      pushFeed(FEED_TEXT.QUEUED(queueGuestName(event.npcId)));
+    } else if (event.type === 'visitorDeferred') {
+      if (!deferredNpcIds.has(event.npcId)) {
+        deferredNpcIds.add(event.npcId);
+        pushFeed(FEED_TEXT.DEFERRED(queueGuestName(event.npcId)));
+      }
+    } else if (event.type === 'visitorLost') {
+      deferredNpcIds.delete(event.npcId);
+      pushFeed(FEED_TEXT.LOST(queueGuestName(event.npcId)));
+    } else if (event.type === 'guestSeated') {
+      if (isVisitorGuest(event.guestId) && !seatedVisitors.has(event.guestId)) {
+        deferredNpcIds.delete(event.guestId);
+        pushFeed(FEED_TEXT.FROM_QUEUE(queueGuestName(event.guestId)));
+      }
+    }
+  }
+}
+
+/** 推进 1 秒、消费事件并重绘（供计时器与测试驱动） */
+export function stepTick() {
+  const events = tick(state);
+  consumeEvents(events);
+  render();
+  if (state.closed) restartTimer();
+}
+
 function restartTimer() {
   if (timer) clearInterval(timer);
   timer = null;
   if (state.closed) return;
 
-  timer = setInterval(() => {
-    tick(state);
-    render();
-    if (state.closed) restartTimer();
-  }, (TIME.TICK_SECONDS * 1000) / speed);
+  timer = setInterval(() => stepTick(), (TIME.TICK_SECONDS * 1000) / speed);
 }
 
 function toast(text) {
@@ -528,6 +617,8 @@ export function handleClick(event) {
       toast(REASON_TEXT[result.reason] ?? result.reason);
       return;
     }
+    clearFeed();
+    consumeEvents(result.events);
     restartTimer();
     render();
     return;
@@ -580,6 +671,7 @@ function newRun() {
   state = createInitialState({ seed: Number.isInteger(raw) ? raw : undefined });
   byId('seed').value = String(state.seed);
   selectedMaterial = null;
+  clearFeed();
   restartTimer();
   render();
 }
@@ -603,6 +695,7 @@ buildSlots();
 buildSeats();
 buildInventory();
 buildShop();
+buildSide();
 buildReport();
 
 byId('seed').value = String(state.seed);

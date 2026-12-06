@@ -501,3 +501,382 @@ test('U12 候位徽标：到访者带「（到访）」后缀、空队列无括�
 
   resetUi();
 });
+
+// ============================================================
+// 批 C1b（U13~U17）：前台动态（feedLines / stepTick / consumeEvents）
+// ============================================================
+const { VISIT } = await import('../config.js');
+const { createGuest } = await import('../src/state.js');
+
+function feedRows() {
+  return elements.get('tray').children
+    .filter((node) => node.dataset && node.dataset.feed !== undefined)
+    .sort((a, b) => Number(a.dataset.feed) - Number(b.dataset.feed));
+}
+
+function trayTextNode() {
+  return elements.get('tray').children.find((node) => !node.dataset || node.dataset.feed === undefined);
+}
+
+function withNaturalDisabled(fn) {
+  const original = VISIT.NATURAL_ENABLED;
+  VISIT.NATURAL_ENABLED = false;
+  try {
+    return fn();
+  } finally {
+    VISIT.NATURAL_ENABLED = original;
+  }
+}
+
+// ============================================================
+// U13 进入次日预告与清空昨日动态
+// ============================================================
+test('U13 进入次日预告与清空昨日动态：旧动态清除、invite 产生今日预告、只建一次计时器', () => {
+  const state = resetUi();
+  state.pendingVisitors = [{ npcId: 'ANT_FOREMAN', source: 'guaranteed', day: 1 }];
+  state.nextArrivalAt = 1;
+  ui.stepTick();
+  assert.equal(feedRows()[0].textContent, '红魔蚁工头到店入座');
+
+  state.invites = [{ npcId: 'ANT_FOREMAN', day: 1 }];
+  click(ui.interactive.closeButton);
+  assert.equal(state.closed, true);
+
+  withNaturalDisabled(() => {
+    const origChance = state.rng.chancePercent;
+    state.rng.chancePercent = () => true;
+    try {
+      withIntervalSpy((calls) => {
+        click(ui.interactive.nextDayButton);
+        assert.equal(calls.length, 1);
+        assert.equal(calls[0], 1000);
+      });
+    } finally {
+      state.rng.chancePercent = origChance;
+    }
+  });
+
+  const rows = feedRows();
+  assert.equal(state.day, 2);
+  assert.equal(rows.some((row) => row.textContent.includes('红魔蚁工头到店入座')), false);
+  assert.equal(rows[0].textContent, '今日预告：红魔蚁工头将来访');
+  assert.equal(rows[0].hidden, false);
+  assert.equal(rows[1].hidden, true);
+  assert.equal(rows[1].textContent, '');
+});
+
+// ============================================================
+// U14 到店入座、入候位、候位补座
+// ============================================================
+test('U14 到店入座、入候位、候位补座：同批去重与普通客人无提示', () => {
+  // (a) 空座位到店入座（同批 guestSeated + visitorSeated 只显示一条）
+  {
+    const state = resetUi();
+    state.day = 2;
+    state.pendingVisitors = [{ npcId: 'ANT_FOREMAN', source: 'guaranteed', day: 2 }];
+    state.nextArrivalAt = 1;
+    ui.stepTick();
+
+    const rows = feedRows();
+    assert.equal(rows[0].textContent, '红魔蚁工头到店入座');
+    assert.equal(rows[0].hidden, false);
+    assert.equal(rows[1].hidden, true);
+    assert.equal(rows[1].textContent, '');
+  }
+
+  // (b) 座位全满、候位未满 → 入候位
+  {
+    const state = resetUi();
+    state.day = 2;
+    state.seats[0] = createGuest(state, 'GUEST_BONE_KING_GUARD');
+    state.seats[1] = createGuest(state, 'GUEST_WANDERING_SKELETON');
+    state.queue = [];
+    state.pendingVisitors = [{ npcId: 'ANT_FOREMAN', source: 'guaranteed', day: 2 }];
+    state.nextArrivalAt = 1;
+    ui.stepTick();
+
+    const rows = feedRows();
+    assert.equal(rows[0].textContent, '红魔蚁工头到店，进入候位');
+    assert.equal(rows[0].hidden, false);
+    assert.equal(rows[1].hidden, true);
+  }
+
+  // (c) 队列里到访者补座
+  {
+    const state = resetUi();
+    state.day = 2;
+    state.nextArrivalAt = 999;
+    state.queue = [{ guestId: 'ANT_FOREMAN', enqueuedAt: 0 }];
+    ui.stepTick();
+
+    const rows = feedRows();
+    assert.equal(rows[0].textContent, '红魔蚁工头从候位入座');
+    assert.equal(rows[0].hidden, false);
+    assert.equal(rows[1].hidden, true);
+  }
+
+  // (d) 队列里普通客人补座不产生动态
+  {
+    const state = resetUi();
+    state.day = 2;
+    state.nextArrivalAt = 999;
+    state.queue = [{ guestId: 'GUEST_BONE_KING_GUARD', enqueuedAt: 0 }];
+    ui.stepTick();
+
+    assert.equal(state.seats[0].guestId, 'GUEST_BONE_KING_GUARD');
+    for (const row of feedRows()) {
+      assert.equal(row.hidden, true);
+      assert.equal(row.textContent, '');
+    }
+  }
+});
+
+// ============================================================
+// U15 候位已满的推迟与去重
+// ============================================================
+test('U15 候位已满的推迟与去重：连续推迟只一条，入队移除 Set 后再推迟可再提示', () => {
+  const state = resetUi();
+  state.day = 2;
+  state.seats[0] = createGuest(state, 'GUEST_BONE_KING_GUARD');
+  state.seats[1] = createGuest(state, 'GUEST_WANDERING_SKELETON');
+  state.queue = [
+    { guestId: 'GUEST_APPRENTICE_SWORDSMAN', enqueuedAt: 0 },
+    { guestId: 'GUEST_APPRENTICE_SWORDSMAN', enqueuedAt: 0 },
+    { guestId: 'GUEST_APPRENTICE_SWORDSMAN', enqueuedAt: 0 },
+  ];
+  state.pendingVisitors = [{ npcId: 'ANT_FOREMAN', source: 'guaranteed', day: 2 }];
+
+  for (const at of [1, 2, 3]) {
+    state.nextArrivalAt = at;
+    ui.stepTick();
+  }
+
+  let rows = feedRows();
+  assert.equal(rows[0].textContent, '红魔蚁工头到店，候位已满，暂在门口等候');
+  assert.equal(rows[0].hidden, false);
+  for (let i = 1; i < 5; i += 1) {
+    assert.equal(rows[i].hidden, true);
+    assert.equal(rows[i].textContent, '');
+  }
+
+  // 腾出一个候位，使之入候位并从 deferredNpcIds 移除
+  state.queue.pop();
+  state.nextArrivalAt = 4;
+  ui.stepTick();
+
+  rows = feedRows();
+  assert.equal(rows[0].textContent, '红魔蚁工头到店，进入候位');
+  assert.equal(rows[1].textContent, '红魔蚁工头到店，候位已满，暂在门口等候');
+  assert.equal(rows[2].hidden, true);
+
+  // 重新塞满候位并放回队首，推迟提示应再次出现
+  state.queue = [
+    { guestId: 'GUEST_APPRENTICE_SWORDSMAN', enqueuedAt: 4 },
+    { guestId: 'GUEST_APPRENTICE_SWORDSMAN', enqueuedAt: 4 },
+    { guestId: 'GUEST_APPRENTICE_SWORDSMAN', enqueuedAt: 4 },
+  ];
+  state.pendingVisitors = [{ npcId: 'ANT_FOREMAN', source: 'guaranteed', day: 2 }];
+  state.nextArrivalAt = 5;
+  ui.stepTick();
+
+  rows = feedRows();
+  assert.equal(rows[0].textContent, '红魔蚁工头到店，候位已满，暂在门口等候');
+  assert.equal(rows[1].textContent, '红魔蚁工头到店，进入候位');
+  assert.equal(rows[2].textContent, '红魔蚁工头到店，候位已满，暂在门口等候');
+  assert.equal(rows[3].hidden, true);
+});
+
+// ============================================================
+// U16 候位超时与计时器接线
+// ============================================================
+test('U16 候位超时与计时器接线：到访者超时、普通超时无提示、setInterval 回调走 stepTick', () => {
+  // (a) 到访者候位超时
+  {
+    const state = resetUi();
+    state.day = 2;
+    state.seats[0] = createGuest(state, 'GUEST_BONE_KING_GUARD');
+    state.seats[1] = createGuest(state, 'GUEST_WANDERING_SKELETON');
+    state.queue = [{ guestId: 'ANT_FOREMAN', enqueuedAt: 0 }];
+    state.time = 44;
+    state.nextArrivalAt = 999;
+    ui.stepTick();
+
+    const rows = feedRows();
+    assert.deepEqual(state.queue, []);
+    assert.equal(rows[0].textContent, '红魔蚁工头等得太久，离开了');
+    assert.equal(rows[0].hidden, false);
+    assert.equal(rows[1].hidden, true);
+    assert.equal(rows.some((row) => row.textContent.includes('queueTimeout')), false);
+  }
+
+  // (b) 普通客人候位超时不产生动态
+  {
+    const state = resetUi();
+    state.day = 2;
+    state.seats[0] = createGuest(state, 'GUEST_BONE_KING_GUARD');
+    state.seats[1] = createGuest(state, 'GUEST_WANDERING_SKELETON');
+    state.queue = [{ guestId: 'GUEST_APPRENTICE_SWORDSMAN', enqueuedAt: 0 }];
+    state.time = 44;
+    state.nextArrivalAt = 999;
+    ui.stepTick();
+
+    assert.deepEqual(state.queue, []);
+    for (const row of feedRows()) {
+      assert.equal(row.hidden, true);
+      assert.equal(row.textContent, '');
+    }
+  }
+
+  // (c) 计时器回调确实走 stepTick
+  {
+    const state = resetUi();
+    click(ui.interactive.closeButton);
+
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    let capturedCb = null;
+    globalThis.setInterval = (cb) => {
+      capturedCb = cb;
+      return 1;
+    };
+    globalThis.clearInterval = () => {};
+    try {
+      withNaturalDisabled(() => {
+        click(ui.interactive.nextDayButton);
+      });
+      assert.equal(typeof capturedCb, 'function');
+
+      state.seats[0] = createGuest(state, 'GUEST_BONE_KING_GUARD');
+      state.seats[1] = createGuest(state, 'GUEST_WANDERING_SKELETON');
+      state.queue = [{ guestId: 'ANT_FOREMAN', enqueuedAt: 0 }];
+      state.time = 44;
+      state.nextArrivalAt = 999;
+
+      capturedCb();
+
+      const rows = feedRows();
+      assert.equal(rows[0].textContent, '红魔蚁工头等得太久，离开了');
+      assert.equal(rows[0].hidden, false);
+      assert.equal(rows[1].hidden, true);
+    } finally {
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+    }
+  }
+});
+
+// ============================================================
+// U17 容量、顺序、清空、守卫与只读
+// ============================================================
+test('U17 容量、顺序、清空、守卫与只读', () => {
+  const state = resetUi();
+  state.day = 2;
+  state.seats[0] = createGuest(state, 'GUEST_BONE_KING_GUARD');
+  state.seats[1] = createGuest(state, 'GUEST_WANDERING_SKELETON');
+  state.queue = [];
+  state.pendingVisitors = [
+    { npcId: 'ANT_FOREMAN', source: 'natural', day: 2 },
+    { npcId: 'APPRENTICE_PALADIN', source: 'natural', day: 2 },
+    { npcId: 'ANT_R3', source: 'natural', day: 2 },
+    { npcId: 'CLERGY_R4', source: 'natural', day: 2 },
+    { npcId: 'ANT_R5', source: 'natural', day: 2 },
+  ];
+
+  // (a) 连续 6 次 stepTick 产生 6 条不同提示
+  for (const at of [1, 2, 3, 4]) {
+    state.nextArrivalAt = at;
+    ui.stepTick();
+  }
+  state.seats[0] = null;
+  state.nextArrivalAt = 5;
+  ui.stepTick();
+  state.seats[0] = null;
+  state.nextArrivalAt = 999;
+  ui.stepTick();
+
+  const rowsAfterSix = feedRows();
+  assert.equal(rowsAfterSix.length, 5);
+  for (const row of rowsAfterSix) assert.equal(row.hidden, false);
+  assert.deepEqual(
+    rowsAfterSix.map((row) => row.textContent),
+    [
+      '红魔蚁工头从候位入座',
+      '圣职4阶到店入座',
+      '圣职4阶到店，候位已满，暂在门口等候',
+      '蚁族3阶到店，进入候位',
+      '见习圣骑士到店，进入候位',
+    ],
+  );
+  assert.equal(
+    rowsAfterSix.some((row) => row.textContent.includes('红魔蚁工头到店，进入候位')),
+    false,
+  );
+
+  // (c) 守卫：tray 容器文本未被写脏、parentNode 正确、trayText 为托盘文字
+  const trayEl = elements.get('tray');
+  assert.equal(trayEl.textContent, '');
+  for (const row of rowsAfterSix) {
+    assert.equal(row.parentNode, trayEl);
+  }
+  assert.equal(trayTextNode().textContent, '托盘：空');
+
+  // (d) 只读：已有动态下 render() 不抽随机数、不改 state、不改 feedRows
+  const jsonBefore = JSON.stringify(state);
+  const feedBefore = rowsAfterSix.map((row) => row.textContent);
+  const origRng = state.rng;
+  const origVisitRng = state.visitRng;
+  const origRandom = Math.random;
+  state.rng = throwingRng('state.rng');
+  state.visitRng = throwingRng('state.visitRng');
+  Math.random = () => {
+    throw new Error('Math.random 不应在渲染路径被调用');
+  };
+  try {
+    ui.render();
+    ui.render();
+  } finally {
+    state.rng = origRng;
+    state.visitRng = origVisitRng;
+    Math.random = origRandom;
+  }
+  assert.equal(JSON.stringify(state), jsonBefore);
+  assert.deepEqual(feedRows().map((row) => row.textContent), feedBefore);
+
+  // (b) resetUi 清空；再填满 5 条后打烊进入次日也清空
+  const fresh = resetUi();
+  for (const row of feedRows()) {
+    assert.equal(row.hidden, true);
+    assert.equal(row.textContent, '');
+  }
+
+  fresh.day = 2;
+  fresh.seats[0] = createGuest(fresh, 'GUEST_BONE_KING_GUARD');
+  fresh.seats[1] = createGuest(fresh, 'GUEST_WANDERING_SKELETON');
+  fresh.queue = [];
+  fresh.pendingVisitors = [
+    { npcId: 'ANT_FOREMAN', source: 'natural', day: 2 },
+    { npcId: 'APPRENTICE_PALADIN', source: 'natural', day: 2 },
+    { npcId: 'ANT_R3', source: 'natural', day: 2 },
+    { npcId: 'CLERGY_R4', source: 'natural', day: 2 },
+    { npcId: 'ANT_R5', source: 'natural', day: 2 },
+  ];
+  for (const at of [1, 2, 3, 4]) {
+    fresh.nextArrivalAt = at;
+    ui.stepTick();
+  }
+  fresh.seats[0] = null;
+  fresh.nextArrivalAt = 5;
+  ui.stepTick();
+  for (const row of feedRows()) assert.equal(row.hidden, false);
+
+  click(ui.interactive.closeButton);
+  withNaturalDisabled(() => {
+    click(ui.interactive.nextDayButton);
+  });
+  for (const row of feedRows()) {
+    assert.equal(row.hidden, true);
+    assert.equal(row.textContent, '');
+  }
+
+  resetUi();
+});
